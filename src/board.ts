@@ -1,11 +1,14 @@
-// Pure logic for Quiet Board: parsing, validation, freshness ("fog") and age
-// formatting. No `obsidian` import, so Node's test runner can load it directly.
-// Only erasable TypeScript syntax is used here (Node strips the types).
+// Pure logic for Quiet Board: parsing, validation, freshness ("fog"), chart
+// stats, range filtering/sorting, and formatting. No `obsidian` import, so
+// Node's test runner can load it directly. Only erasable TypeScript syntax is
+// used here (Node strips the types).
 
 export const SPEC = "quiet-board/1";
 
 export type Tone = "neutral" | "up" | "down" | "warn" | "muted";
 const TONES: readonly string[] = ["neutral", "up", "down", "warn", "muted"];
+
+export type CardEmphasis = "hero";
 
 /** Freshness inputs as written in the file (strings and seconds). */
 export interface Stamp {
@@ -18,6 +21,7 @@ export interface CardItem extends Stamp {
 	value: string;
 	note?: string;
 	delta?: string;
+	emphasis?: CardEmphasis;
 	tone: Tone;
 }
 
@@ -117,6 +121,10 @@ function tone(v: unknown): Tone {
 	return typeof v === "string" && TONES.includes(v) ? (v as Tone) : "neutral";
 }
 
+function emphasis(v: unknown): CardEmphasis | undefined {
+	return v === "hero" ? "hero" : undefined;
+}
+
 /** Parse the file text. Never throws. */
 export function parseBoard(text: string): ParseResult {
 	let raw: unknown;
@@ -175,6 +183,7 @@ function normalizeBlock(b: unknown, index: number): Block {
 				value: str(it.value) ?? "",
 				note: str(it.note),
 				delta: str(it.delta),
+				emphasis: emphasis(it.emphasis),
 				tone: tone(it.tone),
 				as_of: str(it.as_of),
 				stale_after: seconds(it.stale_after),
@@ -336,6 +345,17 @@ export function freshness(
 	return { ageMs, stale };
 }
 
+/**
+ * Whether an item card should show its own age chip: show when it is fogged
+ * differently from the block, or when it carries a distinct stamp/age from the
+ * block chip, avoiding repeating the block's age on every card.
+ */
+export function showItemChip(item: Stamp, itemF: Freshness, blockF: Freshness): boolean {
+	if (itemF.stale !== blockF.stale) return true;
+	if (item.as_of === undefined && item.stale_after === undefined) return false;
+	return chipText(itemF) !== chipText(blockF);
+}
+
 /** `45 m`, `3 h`, `12 d`. Under an hour: minutes; under two days: hours; then days. */
 export function formatAge(ageMs: number): string {
 	const min = Math.floor(Math.max(0, ageMs) / 60000);
@@ -364,6 +384,39 @@ export function formatClock(ms: number, tz: string | undefined, nowMs: number): 
 		minute: "2-digit",
 	}).format(new Date(ms));
 	return day(ms) === day(nowMs) ? clock : `${day(ms)} ${clock}`;
+}
+
+/** Short date for chart axes and tooltips: `12 Nov` (or `12 Nov 14:20` when `withTime`). */
+export function formatShortDate(ms: number, tz: string | undefined, withTime = false): string {
+	const d = new Intl.DateTimeFormat("en-GB", {
+		timeZone: tz,
+		day: "numeric",
+		month: "short",
+	}).format(new Date(ms));
+	if (!withTime) return d;
+	const clock = new Intl.DateTimeFormat("en-GB", {
+		timeZone: tz,
+		hourCycle: "h23",
+		hour: "2-digit",
+		minute: "2-digit",
+	}).format(new Date(ms));
+	return `${d} ${clock}`;
+}
+
+/** Format a number with commas and up to 2 decimal places (`5,432.10`). */
+export function formatNum(n: number, decimals = 2): string {
+	if (!Number.isFinite(n)) return "";
+	return new Intl.NumberFormat("en-US", {
+		minimumFractionDigits: decimals,
+		maximumFractionDigits: decimals,
+	}).format(n);
+}
+
+/** Format a signed delta (`+1,032.08` or `-968.25`). */
+export function formatSignedNum(n: number, decimals = 2): string {
+	if (!Number.isFinite(n)) return "";
+	const sign = n > 0.0005 ? "+" : n < -0.0005 ? "-" : "";
+	return `${sign}${formatNum(Math.abs(n), decimals)}`;
 }
 
 /** Whether written_at is more than FUTURE_SLACK_MS ahead of now (a wrong clock). */
@@ -395,7 +448,126 @@ export function sparkBounds(points: [number, number][]): { t0: number; t1: numbe
 	return { t0, t1, v0, v1 };
 }
 
+export interface SparkStats {
+	count: number;
+	first: number;
+	last: number;
+	min: number;
+	max: number;
+	delta: number;
+	pct: number | null;
+	spanDays: number;
+	tone: Tone;
+}
+
+/** Period summary computed purely from a spark's points (null when empty). */
+export function sparkStats(points: [number, number][]): SparkStats | null {
+	if (points.length === 0) return null;
+	const { t0, t1, v0, v1 } = sparkBounds(points);
+	const first = points[0][1];
+	const last = points[points.length - 1][1];
+	const delta = last - first;
+	const pct = Math.abs(first) > 1e-9 ? (delta / Math.abs(first)) * 100 : null;
+	const spanDays = Math.max(0, Math.round((t1 - t0) / 86400000));
+	const t: Tone = delta > 0.005 ? "up" : delta < -0.005 ? "down" : "neutral";
+	return { count: points.length, first, last, min: v0, max: v1, delta, pct, spanDays, tone: t };
+}
+
 /** CSS class for a block id: `qb-block-id-<id>`, lower-cased, anything outside [a-z0-9-] becomes `-`. */
 export function blockIdClass(id: string): string {
 	return `qb-block-id-${id.toLowerCase().replace(/[^a-z0-9-]/g, "-")}`;
+}
+
+export type RangeFilter = "all" | "low" | "high" | "unplaced";
+export type RangeSort = "file" | "pos-asc" | "pos-desc" | "val-asc" | "val-desc" | "label";
+
+export interface RangeSummary {
+	total: number;
+	placed: number;
+	low: number;
+	high: number;
+	unplaced: number;
+}
+
+/** Count placed, low-edge, high-edge, and unplaced range items. */
+export function summarizeRanges(items: RangeItem[], edge: number): RangeSummary {
+	let placed = 0;
+	let low = 0;
+	let high = 0;
+	let unplaced = 0;
+	for (const it of items) {
+		if (it.pos === null) {
+			unplaced++;
+			continue;
+		}
+		placed++;
+		if (edge > 0 && it.pos <= edge) low++;
+		if (edge > 0 && it.pos >= 1 - edge) high++;
+	}
+	return { total: items.length, placed, low, high, unplaced };
+}
+
+/** Extract the first signed decimal number from a display string (`"+2.5%"` -> `2.5`, `"-1,234.5"` -> `-1234.5`). */
+export function parseLeadingNumber(s: string | undefined): number | null {
+	if (!s) return null;
+	const m = /[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?/.exec(s);
+	if (!m) return null;
+	const n = Number(m[0].replace(/,/g, ""));
+	return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Partition range items into placed bars and unplaced/failed entries after
+ * applying the active filter and sort. Never mutates `items`.
+ */
+export function selectRanges(
+	items: RangeItem[],
+	filter: RangeFilter,
+	sort: RangeSort,
+	edge: number,
+): { bars: RangeItem[]; unplaced: RangeItem[] } {
+	let bars: RangeItem[] = [];
+	let unplaced: RangeItem[] = [];
+	for (const it of items) {
+		if (it.pos === null) {
+			if (filter === "all" || filter === "unplaced") unplaced.push(it);
+		} else {
+			if (filter === "unplaced") continue;
+			if (filter === "low" && !(edge > 0 && it.pos <= edge)) continue;
+			if (filter === "high" && !(edge > 0 && it.pos >= 1 - edge)) continue;
+			bars.push(it);
+		}
+	}
+	if (sort !== "file") {
+		bars = bars.slice().sort((a, b) => {
+			if (sort === "pos-asc") return (a.pos ?? 0) - (b.pos ?? 0);
+			if (sort === "pos-desc") return (b.pos ?? 0) - (a.pos ?? 0);
+			if (sort === "label") return a.label.localeCompare(b.label);
+			const av = parseLeadingNumber(a.value);
+			const bv = parseLeadingNumber(b.value);
+			if (av === null && bv === null) return a.label.localeCompare(b.label);
+			if (av === null) return 1;
+			if (bv === null) return -1;
+			return sort === "val-asc" ? av - bv : bv - av;
+		});
+	}
+	return { bars, unplaced };
+}
+
+/** Index of the spark point whose x position is closest to `targetX` in `[0, width]`. */
+export function nearestPointIndex(points: [number, number][], targetX: number, width: number): number {
+	if (points.length <= 1 || width <= 0) return 0;
+	const { t0, t1 } = sparkBounds(points);
+	if (t1 === t0) return points.length - 1;
+	const targetT = t0 + (Math.min(width, Math.max(0, targetX)) / width) * (t1 - t0);
+	let bestIdx = 0;
+	let bestDist = Infinity;
+	for (let i = 0; i < points.length; i++) {
+		const d = Math.abs(points[i][0] - targetT);
+		if (d < bestDist) {
+			bestDist = d;
+			bestIdx = i;
+		}
+	}
+	return bestIdx;
 }

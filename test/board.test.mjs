@@ -3,14 +3,23 @@ import assert from "node:assert/strict";
 import {
 	parseBoard,
 	freshness,
+	showItemChip,
 	asOfToMs,
 	formatAge,
 	chipText,
 	formatClock,
+	formatShortDate,
+	formatNum,
+	formatSignedNum,
 	boardStale,
 	boardFromFuture,
 	sparkBounds,
+	sparkStats,
+	nearestPointIndex,
 	blockIdClass,
+	summarizeRanges,
+	parseLeadingNumber,
+	selectRanges,
 	MAX_POINTS,
 } from "../src/board.ts";
 
@@ -271,4 +280,80 @@ test("written time shows a clock today and a date otherwise, and board staleness
 	const r = parseBoard(board([], { stale_after: 3600 }));
 	assert.equal(boardStale(r.board, Date.parse("2026-01-10T12:30:00Z")), false);
 	assert.equal(boardStale(r.board, Date.parse("2026-01-10T13:30:00Z")), true);
+});
+
+test("card emphasis parses hero and drops unknown values", () => {
+	const r = parseBoard(
+		board([
+			{
+				id: "c", kind: "cards", title: "C", as_of: "2026-01-10T12:00:00Z",
+				items: [
+					{ label: "Top", value: "100", emphasis: "hero" },
+					{ label: "Normal", value: "50", emphasis: "giant" },
+					{ label: "Plain", value: "25" },
+				],
+			},
+		]),
+	);
+	assert.equal(r.ok, true);
+	assert.deepEqual(r.board.blocks[0].items.map((i) => i.emphasis), ["hero", undefined, undefined]);
+});
+
+test("showItemChip hides redundant chips matching the block and shows differences", () => {
+	const block = { ageMs: 3600000, stale: false };
+	assert.equal(showItemChip({}, block, block), false);
+	assert.equal(showItemChip({ as_of: "2026-01-10T12:00:00Z" }, { ageMs: 3600000, stale: false }, block), false);
+	assert.equal(showItemChip({ as_of: "2026-01-09T12:00:00Z" }, { ageMs: 25 * 3600000, stale: false }, block), true);
+	assert.equal(showItemChip({}, { ageMs: 3600000, stale: true }, block), true);
+});
+
+test("sparkStats and number/date formatting compute window metrics safely", () => {
+	assert.equal(sparkStats([]), null);
+	const t0 = Date.parse("2026-01-01T12:00:00Z");
+	const t1 = Date.parse("2026-01-11T12:00:00Z");
+	const s = sparkStats([[t0, 1000], [t0 + 2 * D, 900], [t1, 1150]]);
+	assert.deepEqual(s, { count: 3, first: 1000, last: 1150, min: 900, max: 1150, delta: 150, pct: 15, spanDays: 10, tone: "up" });
+	assert.equal(formatNum(5432.1), "5,432.10");
+	assert.equal(formatSignedNum(150), "+150.00");
+	assert.equal(formatSignedNum(-12.5, 1), "-12.5");
+	assert.equal(formatSignedNum(0), "0.00");
+	assert.equal(formatShortDate(t0, "UTC"), "1 Jan");
+	assert.equal(formatShortDate(t0, "UTC", true), "1 Jan 12:00");
+});
+
+test("nearestPointIndex picks the closest timestamp across width", () => {
+	const t0 = Date.parse("2026-01-01T00:00:00Z");
+	const pts = [[t0, 1], [t0 + D, 2], [t0 + 4 * D, 3]];
+	assert.equal(nearestPointIndex(pts, 0, 100), 0);
+	assert.equal(nearestPointIndex(pts, 24, 100), 1);
+	assert.equal(nearestPointIndex(pts, 90, 100), 2);
+	assert.equal(nearestPointIndex([[t0, 1]], 50, 100), 0);
+});
+
+test("range summary, value parsing, filtering and sorting work deterministically", () => {
+	const items = [
+		{ label: "ZETA", pos: 0.9, value: "+12.5%", tone: "up" },
+		{ label: "ALFA", pos: 0.1, value: "-40.0%", tone: "down" },
+		{ label: "MID", pos: 0.5, value: "-5.0%", tone: "down" },
+		{ label: "NOPE", pos: null, value: undefined, note: "missing", tone: "warn" },
+	];
+	assert.deepEqual(summarizeRanges(items, 0.15), { total: 4, placed: 3, low: 1, high: 1, unplaced: 1 });
+	assert.equal(parseLeadingNumber("+12.5%"), 12.5);
+	assert.equal(parseLeadingNumber("-1,234.50 EUR"), -1234.5);
+	assert.equal(parseLeadingNumber("P&L ?"), null);
+
+	const all = selectRanges(items, "all", "file", 0.15);
+	assert.deepEqual(all.bars.map((i) => i.label), ["ZETA", "ALFA", "MID"]);
+	assert.deepEqual(all.unplaced.map((i) => i.label), ["NOPE"]);
+
+	assert.deepEqual(selectRanges(items, "low", "file", 0.15).bars.map((i) => i.label), ["ALFA"]);
+	assert.deepEqual(selectRanges(items, "high", "file", 0.15).bars.map((i) => i.label), ["ZETA"]);
+	assert.deepEqual(selectRanges(items, "unplaced", "file", 0.15).bars.length, 0);
+	assert.deepEqual(selectRanges(items, "unplaced", "file", 0.15).unplaced.map((i) => i.label), ["NOPE"]);
+
+	assert.deepEqual(selectRanges(items, "all", "pos-asc", 0.15).bars.map((i) => i.label), ["ALFA", "MID", "ZETA"]);
+	assert.deepEqual(selectRanges(items, "all", "pos-desc", 0.15).bars.map((i) => i.label), ["ZETA", "MID", "ALFA"]);
+	assert.deepEqual(selectRanges(items, "all", "val-desc", 0.15).bars.map((i) => i.label), ["ZETA", "MID", "ALFA"]);
+	assert.deepEqual(selectRanges(items, "all", "val-asc", 0.15).bars.map((i) => i.label), ["ALFA", "MID", "ZETA"]);
+	assert.deepEqual(selectRanges(items, "all", "label", 0.15).bars.map((i) => i.label), ["ALFA", "MID", "ZETA"]);
 });
